@@ -18,7 +18,7 @@ trap 'rm -rf "$tree"' EXIT
 git -C "$repo" archive HEAD | tar -x -C "$tree"
 mkdir -p "$kit/images" "$kit/skill"
 cp -R "$tree/packaging/beta/kit/." "$kit/"
-cp "$tree/THIRD-PARTY-NOTICES.txt" "$kit/"
+cp "$tree/LICENSE" "$tree/NOTICE" "$tree/THIRD-PARTY-NOTICES.txt" "$kit/"
 cp -R "$tree/skills/vphone" "$kit/skill/vphone"
 rm -r "$kit/skill/vphone/tests" "$kit/skill/vphone/resources.go" 
 sed -i.bak "s/0.1.0-beta.1/$version/" "$kit/compose.yaml" && rm "$kit/compose.yaml.bak"
