@@ -67,6 +67,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case err != nil:
 		fmt.Fprintln(stderr, "5xb-migrate:", err)
 		return 1
+	case !rep.Pending:
 	case !*apply:
 		fmt.Fprintln(stdout, "\nNothing was changed. Run 5xb-migrate -apply to migrate.")
 	default:
@@ -90,9 +91,12 @@ func launchFiles(home string) []string {
 	var out []string
 	for _, name := range []string{"vswitch", "number-five"} {
 		if runtime.GOOS == "darwin" {
-			out = append(out, filepath.Join(home, "Library", "LaunchAgents", "homebrew.mxcl."+name+".plist"))
+			// Homebrew's older and current service file names.
+			out = append(out, filepath.Join(home, "Library", "LaunchAgents", "homebrew.mxcl."+name+".plist"),
+				filepath.Join(home, "Library", "LaunchAgents", "sh.brew."+name+".plist"))
 		} else {
-			out = append(out, filepath.Join(home, ".config", "systemd", "user", "homebrew."+name+".service"))
+			out = append(out, filepath.Join(home, ".config", "systemd", "user", "homebrew."+name+".service"),
+				filepath.Join(home, ".config", "systemd", "user", "sh.brew."+name+".service"))
 		}
 	}
 	return out

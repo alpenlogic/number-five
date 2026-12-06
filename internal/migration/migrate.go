@@ -34,6 +34,8 @@ type Options struct {
 // Report is what happened, or with Apply false what would happen.
 type Report struct {
 	Lines []string
+	// Pending is set when some old folder still needs moving.
+	Pending bool
 	// Reassign lists projects whose hooks and MCP entries were left as they
 	// were: run 5xb-vn-assign there again.
 	Reassign []string
@@ -99,6 +101,7 @@ func Run(o Options) (Report, error) {
 		rep.say("Nothing to migrate.")
 		return rep, nil
 	}
+	rep.Pending = true
 
 	var refuse []string
 	if o.Prefix != "" {
@@ -332,7 +335,9 @@ func markOld(rep *Report, todo []Root, id string, now time.Time) error {
 func serviceName(launchFile string) string {
 	base := filepath.Base(launchFile)
 	base = strings.TrimSuffix(strings.TrimSuffix(base, ".plist"), ".service")
-	base = strings.TrimPrefix(strings.TrimPrefix(base, "homebrew.mxcl."), "homebrew.")
+	for _, prefix := range []string{"homebrew.mxcl.", "sh.brew.", "homebrew."} {
+		base = strings.TrimPrefix(base, prefix)
+	}
 	return base
 }
 
