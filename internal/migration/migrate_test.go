@@ -564,3 +564,29 @@ func TestTrailingDataInAMarkerIsPending(t *testing.T) {
 		t.Errorf("trailing whitespace refused: %s", p)
 	}
 }
+
+func TestCurrentHomebrewServiceNameRefuses(t *testing.T) {
+	f := newFixture(t)
+	o := f.options(true)
+	plist := filepath.Join(f.home, "Library", "LaunchAgents", "sh.brew.vswitch.plist")
+	o.LaunchFiles = append(o.LaunchFiles, plist)
+	write(t, plist, "", 0600)
+	_, err := Run(o)
+	var r *Refusal
+	if !errors.As(err, &r) || !strings.Contains(err.Error(), "brew services stop vswitch") {
+		t.Fatalf("a registered sh.brew service was not refused: %v", err)
+	}
+}
+
+func TestNothingToMigrateIsNotPending(t *testing.T) {
+	f := newFixture(t)
+	if rep, err := Run(f.options(false)); err != nil || !rep.Pending {
+		t.Fatalf("unmigrated install not pending: %v %v", rep.Pending, err)
+	}
+	if _, err := Run(f.options(true)); err != nil {
+		t.Fatal(err)
+	}
+	if rep, err := Run(f.options(false)); err != nil || rep.Pending {
+		t.Fatalf("a migrated install is still pending: %v %v", rep.Pending, err)
+	}
+}
