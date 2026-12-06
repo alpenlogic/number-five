@@ -37,7 +37,14 @@ Your account, numbers, trust lists, assignments and unread notes carry over.
 4. If `5xb-migrate` listed projects it could not update, repair each before
    opening it. It leaves a project alone when you had edited its hooks or MCP
    entry, or when they run programs from another folder. Its number stays
-   assigned and its old entries stay in place. In that project folder:
+   assigned and its old entries stay in place. First note the project's
+   `label`, `vn` and `stateDir`:
+
+   ```sh
+   5xb-vn-list -json
+   ```
+
+   Then, in that project folder:
 
    ```sh
    5xb-vn-unassign                 # add -app codex for a Codex project
@@ -49,11 +56,12 @@ Your account, numbers, trust lists, assignments and unread notes carry over.
    you no longer want. Then give the folder the same number again:
 
    ```sh
-   5xb-vn-assign -label NAME    # add -app codex for Codex
+   5xb-vn-assign -label LABEL -state-dir STATEDIR    # add -app codex for Codex
    ```
 
-   It lists your numbers with their folders; choose the one this project had,
-   so its trust list and unread notes stay the same.
+   Use the `label` and `stateDir` you noted. The number's folder is then the
+   same one (`~/.5xb/...`, or wherever you keep it), so its number, trust
+   list and unread notes stay the same.
 5. Start your chats again (`5xb-claude -c` for Claude Code).
 
 ## What was new in beta.8
