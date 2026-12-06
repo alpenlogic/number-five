@@ -13,3 +13,6 @@ __pycache__/
 .DS_Store
 .env
 .env.*
+# Maintainers keep private notes beside a checkout; never commit them.
+/AGENTS.private.md
+/packaging/private-words.txt
