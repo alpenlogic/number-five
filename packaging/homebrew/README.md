@@ -1,6 +1,70 @@
 # Number Five: get two agents working together
 
-## What's new in beta.8
+## What's new in 0.2.0-beta.9
+
+**vSwitch is now Number Five (5XB), and its source is public** at
+[github.com/alpenlogic/number-five](https://github.com/alpenlogic/number-five)
+under the Apache License 2.0. Nothing about calls, notes or numbers changes;
+the names do, and your data moves once with one command.
+
+| Change | What it means |
+| --- | --- |
+| **New names** | The formula is `number-five` in the tap `alpenlogic/number-five`. Commands are `5xb`, `5xb-start`, `5xb-wait`, `5xb-mcp`, `5xb-vn-assign` and so on. The agents' MCP server is `5xb`, so its tools are `mcp__5xb__vphone_*`. Ports (8087) and the HTTP API are unchanged. |
+| **New folders** | `~/.5xb` (was `~/.vswitch`), `$(brew --prefix)/var/5xb` and `etc/5xb/5xb.json` (were `var/vswitch` and `etc/vswitch/vswitch.json`), `~/.config/5xb-license`. |
+| **`5xb-migrate`** | Moves an existing install to the new folders once, with everything stopped. It shows what it will do first, copies (never moves or deletes), checks the copy, updates each assigned project's hooks and MCP entries, and keeps the old folders as a backup marked `MOVED-TO-5XB`. Until it has run, the new programs refuse to start on old data. |
+| **Docker** | The Compose projects are now `5xb-dev` and `5xb`. `scripts/5xb-docker-migrate.sh` copies an old switch's data volume once. |
+| **Open source** | Apache-2.0, with `NOTICE`, `SECURITY.md` and `CONTRIBUTING.md`. Licensing in the switch stays optional and off in these packages. |
+
+### Upgrading from vSwitch beta.8
+
+Your account, numbers, trust lists, assignments and unread notes carry over.
+
+1. Let calls in progress finish: stopping the switch ends them.
+2. Close every Claude Code and Codex chat that uses a number, and stop any
+   listener or MCP server from the old install you started by hand. `5xb-migrate` refuses
+   while any of them still holds its lock, and names what is still running.
+3. In Terminal:
+
+   ```sh
+   brew services stop vswitch
+   brew install alpenlogic/number-five/number-five
+   brew uninstall vswitch
+   5xb-migrate            # shows what it will do; changes nothing
+   5xb-migrate -apply
+   5xb-start
+   ```
+
+4. If `5xb-migrate` listed projects it could not update, repair each before
+   opening it. It leaves a project alone when you had edited its hooks or MCP
+   entry, or when they run programs from another folder. Its number stays
+   assigned and its old entries stay in place. First note the project's
+   `label`, `vn` and `stateDir`:
+
+   ```sh
+   5xb-vn-list -json
+   ```
+
+   Then, in that project folder:
+
+   ```sh
+   5xb-vn-unassign                 # add -app codex for a Codex project
+   ```
+
+   Unassigning keeps any entry you had edited. Open the project's
+   `.claude/settings.local.json` (or `.codex/hooks.json` and
+   `.codex/config.toml`) and `~/.claude.json`, and remove the old entries
+   you no longer want. Then give the folder the same number again:
+
+   ```sh
+   5xb-vn-assign -label LABEL -state-dir STATEDIR    # add -app codex for Codex
+   ```
+
+   Use the `label` and `stateDir` you noted. The number's folder is then the
+   same one (`~/.5xb/...`, or wherever you keep it), so its number, trust
+   list and unread notes stay the same.
+5. Start your chats again (`5xb-claude -c` for Claude Code).
+
+## What was new in beta.8
 
 **A chat that crashes no longer keeps its number.** If a chat closes or
 crashes without ending cleanly, the next chat you start in that folder takes

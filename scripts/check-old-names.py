@@ -37,6 +37,8 @@ UPGRADE = {
     ".gitignore": [r"^/vswitch"],
     "README.md": [r"from vSwitch", r"vswitch-dev"],
     "packaging/beta/kit/README.md": [r"vSwitch kit", r"-p vswitch\b"],
+    "packaging/homebrew/README.md": [r"vSwitch is now", r"from vSwitch", r"brew (services stop|uninstall) vswitch",
+                                    r"~/\.vswitch", r"(var|etc)/vswitch", r"vswitch\.json"],
     "packaging/homebrew/number-five.rb.in": [r"from vSwitch", r"vSwitch stopped", r"brew (services stop|uninstall) vswitch"],
     "scripts/5xb-account.sh": [r"vSwitch volume"],
     "packaging/beta/kit/scripts/5xb-account.sh": [r"vSwitch volume"],
