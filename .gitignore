@@ -1,0 +1,15 @@
+/bin/
+# `go build ./cmd/<name>` without -o writes the binary at the repository root.
+/vswitch
+/vswitch-*
+/5xb
+/5xb-*
+/logs/
+/run/
+/configs/local/
+__pycache__/
+*.py[cod]
+.idea/
+.DS_Store
+.env
+.env.*

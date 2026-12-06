@@ -1,0 +1,40 @@
+name: 5xb
+services:
+  5xb:
+    image: 5xb-beta:${NUMBER_FIVE_VERSION:-0.1.0-beta.1}
+    init: true
+    # A maintenance restart ends with a clean exit; this brings the switch
+    # back. docker compose stop still stops it.
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${NUMBER_FIVE_PORT:-8087}:8087"
+    volumes:
+      - switch-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    stop_grace_period: 15s
+    healthcheck:
+      test: [CMD, curl, --noproxy, '*', --fail, --silent, --max-time, '2', 'http://127.0.0.1:8087/healthz']
+      interval: 5s
+      timeout: 3s
+      retries: 5
+  mcp:
+    image: 5xb-beta:${NUMBER_FIVE_VERSION:-0.1.0-beta.1}
+    profiles: [mcp]
+    # Enrollment stays loopback-only: no relaxation for container peers.
+    network_mode: service:5xb
+    depends_on:
+      5xb:
+        condition: service_healthy
+    stdin_open: true
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    command: [5xb-mcp, -state-dir, /state]
+volumes:
+  switch-data:

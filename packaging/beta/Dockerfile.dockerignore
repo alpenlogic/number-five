@@ -1,0 +1,24 @@
+# Beta image build context: the repository allowlist plus the kit config.
+**
+!go.mod
+!go.sum
+!THIRD-PARTY-NOTICES.txt
+!cmd/
+!cmd/**
+!internal/
+!internal/**
+!skills/
+!skills/vphone/
+!skills/vphone/SKILL.md
+!skills/vphone/resources.go
+!skills/vphone/references/
+!skills/vphone/references/*.md
+!skills/vphone/scripts/
+!skills/vphone/scripts/bootstrap.py
+!configs/
+!configs/docker-5xb.json
+!packaging/
+!packaging/beta/
+!packaging/beta/kit/
+!packaging/beta/kit/config/
+!packaging/beta/kit/config/5xb.json

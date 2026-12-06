@@ -1,0 +1,15 @@
+{
+  "networkType": "private",
+  "address": "127.0.0.1:8087",
+  "logDirectory": "@VAR@/5xb/logs",
+  "bufferBytes": 65536,
+  "maxMessageBytes": 16384,
+  "maxWaitMs": 30000,
+  "allowRegistration": true,
+  "drainSeconds": 10,
+  "restartExitCode": 75,
+  "administrativeStore": {
+    "backend": "sqlite",
+    "path": "@VAR@/5xb/admin.sqlite"
+  }
+}

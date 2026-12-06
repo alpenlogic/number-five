@@ -1,0 +1,83 @@
+#!/bin/bash
+# Print a 5XB's development journals to standard output, oldest first,
+# formatted by 5xb-pp, so they can be piped to more, less or grep.
+#
+#   5xb-log                 # every call event and note
+#   5xb-log 01dcc8ab        # one call, by the start of its call ID
+#   5xb-log notes           # contact notes only
+#   5xb-log --raw ...       # JSON lines instead of formatted text
+#
+# Read-only: it only reads journal files inside the switch container (on the
+# ssh host NUMBER_FIVE_REMOTE, if set), or, with NUMBER_FIVE_LOGS set (a native
+# install), in that directory.
+set -euo pipefail
+container=${NUMBER_FIVE_CONTAINER:-} remote=${NUMBER_FIVE_REMOTE:-} raw=false
+args=()
+for a in "$@"; do
+  case "$a" in
+    --raw) raw=true ;;
+    *) args+=("$a") ;;
+  esac
+done
+case "${args[0]:-all}" in
+  all) files='/data/logs/contact-inbox.jsonl /data/logs/call-*.jsonl /data/logs/blackboard-*.jsonl' ;;
+  notes) files='/data/logs/contact-inbox.jsonl' ;;
+  *[!0-9a-f]*) echo "5xb-log: '${args[0]}' is not a call ID prefix" >&2; exit 2 ;;
+  *) files="/data/logs/call-${args[0]}*.jsonl /data/logs/blackboard-${args[0]}*.jsonl" ;;
+esac
+read_logs() {
+  if [[ -n "${NUMBER_FIVE_LOGS:-}" && -z "$remote" ]]; then
+    # Native install: read the directory directly, and only journal files.
+    python3 -I - "$NUMBER_FIVE_LOGS" "${args[0]:-all}" <<'PY'
+import os, re, sys
+logs, scope = sys.argv[1], sys.argv[2]
+journal = re.compile(r"(contact-inbox|(call|blackboard)-[0-9a-f]+(-[0-9]+)?)\.jsonl")
+for name in sorted(os.listdir(logs)):
+    if not journal.fullmatch(name):
+        continue
+    note = name == "contact-inbox.jsonl"
+    if scope == "notes" and not note or scope not in ("all", "notes") and not name.startswith(("call-" + scope, "blackboard-" + scope)):
+        continue
+    try:
+        with open(os.path.join(logs, name), "rb") as f:
+            data = f.read()
+    except OSError:
+        continue
+    # A line still being written is left out.
+    sys.stdout.write(data[:data.rfind(b"\n") + 1].decode("utf-8", "replace"))
+PY
+  elif [[ -n "$remote" ]]; then
+    ssh -o BatchMode=yes "$remote" "docker exec $container sh -c 'cat $files 2>/dev/null; true'"
+  else
+    docker exec "$container" sh -c "cat $files 2>/dev/null; true"
+  fi
+}
+# Without NUMBER_FIVE_CONTAINER, use the one running container of a Compose service
+# named 5xb (a source checkout runs 5xb-dev-5xb-1, the kit
+# 5xb-5xb-1), else the kit's name.
+if [[ -z "$container" && ( -z "${NUMBER_FIVE_LOGS:-}" || -n "$remote" ) ]]; then
+  find="docker ps --filter label=com.docker.compose.service=5xb --format '{{.Names}}'"
+  if [[ -n "$remote" ]]; then
+    names=($(ssh -o BatchMode=yes "$remote" "$find" 2>/dev/null || true))
+  else
+    names=($(sh -c "$find" 2>/dev/null || true))
+  fi
+  if (( ${#names[@]} > 1 )); then
+    echo "5xb-log: several switch containers are running (${names[*]}); set NUMBER_FIVE_CONTAINER to one of them" >&2
+    exit 1
+  fi
+  container=${names[0]:-5xb-5xb-1}
+fi
+# Sort by commit time so events from different calls interleave in order.
+sorted() { read_logs | python3 -c '
+import json, sys
+rows = []
+for line in sys.stdin:
+    try:
+        rows.append((json.loads(line).get("committedAt", ""), line))
+    except ValueError:
+        pass
+for _, line in sorted(rows, key=lambda r: r[0]):
+    sys.stdout.write(line)
+'; }
+if $raw; then sorted; else sorted | "$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")/5xb-pp"; fi

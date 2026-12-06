@@ -1,0 +1,520 @@
+#!/usr/bin/env python3
+"""5xb-doctor: one report on this computer's 5XB setup, for sending
+to whoever helps you. It only reads: it changes nothing, and it never prints
+credentials, license signatures, account details or message text.
+
+    5xb-doctor > 5xb-report.txt
+
+Findings come first, then the details they were drawn from.
+"""
+import base64
+import datetime
+import fcntl
+import glob
+import ipaddress
+import json
+import os
+import platform
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import urllib.parse
+import urllib.request
+
+VERSION = "1"
+HOME = os.path.expanduser("~")
+ROOT = os.environ.get("NUMBER_FIVE_ROOT", os.path.join(HOME, ".5xb"))
+secrets = set()
+findings = []
+details = []
+
+
+def redact(text):
+    """Remove every credential found anywhere in the setup. It runs only when
+    the report is printed, after all of them are known."""
+    text = str(text)
+    for s in sorted(secrets, key=len, reverse=True):
+        if s:
+            text = text.replace(s, "<redacted>")
+    text = re.sub(r"(Bearer\s+)\S+", r"\1<redacted>", text)
+    text = re.sub(r"(--?session(?:=|\s+))\S+", r"\1<token>", text)
+    text = re.sub(r'("(?:credential|token|signature|secret)"\s*:\s*)"[^"]*"', r'\1"<redacted>"', text, flags=re.I)
+    return text.replace(HOME, "~")
+
+
+def out(line=""):
+    details.append(str(line))
+
+
+def section(title):
+    details.append("")
+    details.append("== " + str(title))
+
+
+def problem(text):
+    findings.append("PROBLEM  " + str(text))
+
+
+def note(text):
+    findings.append("note     " + str(text))
+
+
+def ok(text):
+    findings.append("ok       " + str(text))
+
+
+def run(cmd, timeout=15):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, (p.stdout + p.stderr).strip()
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return None, str(e)
+
+
+def read_json(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def read_obj(path, what=None):
+    """A JSON object from path, or {}. A file that exists but is not an
+    object is reported (when what names it) rather than stopping the report."""
+    v = read_json(path)
+    if isinstance(v, dict):
+        return v
+    if what and os.path.exists(path):
+        problem("%s (%s) is damaged: it is not the JSON object 5XB writes." % (what, path))
+    return {}
+
+
+def obj(v):
+    return v if isinstance(v, dict) else {}
+
+
+def num(v):
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return 0
+
+
+def held(lock):
+    """Whether another process holds this flock: True, False, or None when
+    the file does not exist."""
+    try:
+        fd = os.open(lock, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except OSError:
+        return True
+    finally:
+        os.close(fd)
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+opener = urllib.request.build_opener(NoRedirect)
+
+
+def safe_url(url):
+    """The transport the vPhone client allows a credential over: HTTPS, or
+    plain HTTP to this computer only."""
+    u = urllib.parse.urlsplit(url)
+    if u.scheme == "https":
+        return True
+    if u.scheme != "http":
+        return False
+    if u.hostname == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(u.hostname or "").is_loopback
+    except ValueError:
+        return False
+
+
+def get(url, header=None, timeout=3, limit=1 << 20):
+    if header and not safe_url(url):
+        return None, "not asked: a credential is only sent over HTTPS or to this computer"
+    req = urllib.request.Request(url)
+    if header:
+        name, _, value = header.partition(":")
+        req.add_header(name.strip(), value.strip())
+    try:
+        with opener.open(req, timeout=timeout) as r:
+            body = r.read(limit + 1)
+            if len(body) > limit:
+                return None, "response too large"
+            return r.status, json.loads(body.decode() or "null")
+    except urllib.error.HTTPError as e:
+        return e.code, None
+    except Exception as e:
+        return None, type(e).__name__
+
+
+def age(stamp):
+    try:
+        t = datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        return int((datetime.datetime.now(datetime.timezone.utc) - t).total_seconds())
+    except (ValueError, AttributeError):
+        return None
+
+
+# -- computer and install ------------------------------------------------
+
+section("Computer")
+out("report version %s, %s" % (VERSION, datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")))
+out("%s %s (%s), Python %s, shell %s" % (platform.system(), platform.mac_ver()[0] or platform.release(), platform.machine(), platform.python_version(), os.path.basename(os.environ.get("SHELL", "?"))))
+
+section("Install")
+tools = ["5xb", "5xb-start", "5xb-mcp", "5xb-wait", "5xb-account", "5xb-vn-assign", "5xb-vn-list", "5xb-vn-trust", "5xb-vn-hook", "5xb-watch"]
+for t in tools:
+    out("%-18s %s" % (t, shutil.which(t) or "not on PATH"))
+prefix = None
+if shutil.which("brew"):
+    code, text = run(["brew", "--prefix"])
+    prefix = text if code == 0 else None
+    out("Homebrew prefix: %s" % (prefix or text))
+else:
+    out("Homebrew: not on PATH")
+if not shutil.which("5xb-mcp"):
+    problem("5xb tools are not on PATH in this shell; agents started from it cannot use them.")
+version_files = glob.glob(os.path.join(prefix or "/nonexistent", "opt/number-five/share/number-five/VERSION.txt"))
+for vf in version_files:
+    with open(vf) as f:
+        for line in f:
+            if not line.startswith("license public key"):
+                out("  " + line.rstrip())
+        f.seek(0)
+        first = f.readline().strip()
+    if "beta.4" in first or "beta.5" in first:
+        ok(first)
+    else:
+        problem("Installed %s; agent number assignment needs beta.4 or later." % first)
+
+# -- switch --------------------------------------------------------------
+
+section("Switch")
+config_path = os.path.join(prefix, "etc/5xb/5xb.json") if prefix else None
+config = read_obj(config_path, "The switch configuration") if config_path else None
+address = "127.0.0.1:8087"
+if config:
+    out("configuration %s:" % config_path)
+    out(json.dumps(config, indent=2))
+    address = str(config.get("address") or address)
+    lic_path = config.get("licenseFile")
+    lic = read_json(lic_path) if isinstance(lic_path, str) else None
+    if config.get("requireLicense") is True and not any("license public key" in open(v).read() for v in version_files):
+        problem("requireLicense is on, but this package cannot check a license, so the switch refuses to start. Remove it from %s." % config_path)
+    elif config.get("requireLicense") is not True:
+        out("license: not required" + (" (licenseFile is set but not checked)" if lic_path else ""))
+    elif not isinstance(lic, dict):
+        problem("No readable license at %s; requireLicense is on, so the switch refuses to start without one." % lic_path)
+    else:
+        try:
+            info = obj(json.loads(base64.b64decode(str(lic.get("payload") or "") + "===")))
+        except Exception:
+            info = {}
+        exp = info.get("expiresAt", "?")
+        out("license: expires %s, numbers %s, network %s" % (exp, info.get("maxNumbers", "?"), info.get("networkType", "?")))
+        a = age(exp)
+        if a is not None and a > 0:
+            problem("The license expired at %s; the switch accepts no new calls." % exp)
+        elif a is not None and a > -15 * 86400:
+            note("The license expires soon (%s)." % exp)
+else:
+    out("no Homebrew configuration found%s" % (" at " + config_path if config_path else ""))
+url = "http://" + address
+status, service = get(url + "/service")
+if status == 200 and isinstance(service, dict):
+    ok("The switch answers at %s (switch %s)." % (url, service.get("switchId")))
+    out("service: " + json.dumps(service))
+else:
+    problem("The switch does not answer at %s (%s). Start it with 5xb-start, or see the log below." % (url, service if status is None else status))
+if shutil.which("5xb-start"):
+    code, text = run(["5xb-start", "-status"])
+    out("5xb-start -status:")
+    out(text)
+log = os.path.join(prefix, "var/log/5xb.log") if prefix else None
+if log and os.path.exists(log):
+    # Only the switch's and the launcher's own status lines: a developer
+    # build also logs call traffic there, with message text.
+    out("last status lines of %s (call traffic is not shown):" % log)
+    with open(log, errors="replace") as f:
+        lines = f.readlines()
+    status_lines = [l.rstrip() for l in lines if re.match(r"(5xb(-start)?: |5XB listening )", l)]
+    for line in status_lines[-25:]:
+        out("  " + line)
+    out("  (%d other lines not shown)" % (len(lines) - len(status_lines)))
+
+# Only these flags of 5XB processes are shown; anything else on a
+# command line (which may be another program's secret) is left out.
+SHOWN = {"-state-dir", "-config", "-assignment", "-assignment-root", "-switch-url", "-channel", "-channel-trust", "-ring", "-ring-transport", "-app", "-timeout", "-verbose"}
+
+
+def flags(args):
+    """Parse Go-style flags into (name, value or None) pairs."""
+    pairs, i = [], 0
+    while i < len(args):
+        a = args[i]
+        if a.startswith("-"):
+            name, eq, value = a.partition("=")
+            name = "-" + name.lstrip("-")
+            if not eq and i + 1 < len(args) and not args[i + 1].startswith("-") and name not in ("-channel",):
+                value, i = args[i + 1], i + 1
+            pairs.append((name, value if (eq or value) else None))
+        i += 1
+    return pairs
+
+
+def cwd_of(pid):
+    code, text = run(["lsof", "-a", "-d", "cwd", "-p", pid, "-Fn"], timeout=5)
+    for line in text.splitlines() if code == 0 else []:
+        if line.startswith("n"):
+            return line[1:]
+    return "?"
+
+
+section("Processes")
+code, text = run(["ps", "-axo", "pid,ppid,etime,command"])
+waiting = {}
+shown = 0
+for l in text.splitlines():
+    parts = l.split(None, 3)
+    if len(parts) < 4:
+        continue
+    pid, ppid, etime, command = parts
+    args = command.split()
+    exe = os.path.basename(args[0])
+    if exe == "claude":
+        out("%s %s %s claude, working in %s" % (pid, ppid, etime, cwd_of(pid)))
+        shown += 1
+        continue
+    if not exe.startswith("5xb") or exe == "5xb-doctor":
+        continue
+    pairs = flags(args[1:])
+    shown_flags = []
+    for name, value in pairs:
+        if name == "-session":
+            shown_flags.append("-session <token>")
+            # An assigned chat's waiter names its number inside the token.
+            try:
+                tok = json.loads(base64.urlsafe_b64decode(value + "=" * (-len(value) % 4)))
+                vn = tok["handle"]["Binding"]["vn"]
+                waiting[vn] = waiting.get(vn, 0) + 1
+            except Exception:
+                pass
+        elif name in SHOWN:
+            shown_flags.append(name if value is None else "%s %s" % (name, value))
+            if exe == "5xb-wait" and name == "-state-dir" and value:
+                vn = obj(read_json(os.path.join(value, "identity.json"))).get("vn")
+                waiting[vn] = waiting.get(vn, 0) + 1
+        else:
+            shown_flags.append(name + " <not shown>")
+    out("%s %s %s %s %s" % (pid, ppid, etime, args[0], " ".join(shown_flags)))
+    shown += 1
+if not shown:
+    out("no 5xb or claude processes")
+
+# -- Claude Code ---------------------------------------------------------
+
+section("Claude Code")
+if shutil.which("claude"):
+    out("claude: " + run(["claude", "--version"])[1])
+else:
+    note("Claude Code (claude) is not on PATH in this shell.")
+PROVIDERS = ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY")
+provider = [k + " (this shell)" for k in PROVIDERS if os.environ.get(k)]
+managed = ["/Library/Application Support/ClaudeCode/managed-settings.json", "/etc/claude-code/managed-settings.json", os.path.join(HOME, ".claude/settings.json")]
+for path in managed:
+    s = read_json(path)
+    if s is None:
+        continue
+    s = obj(s)
+    env = obj(s.get("env"))
+    provider += ["%s (%s)" % (k, path) for k in PROVIDERS if env.get(k) not in (None, "", "0", "false")]
+    keys = {k: s[k] for k in ("disableAllHooks", "allowManagedHooksOnly", "allowedMcpServers", "deniedMcpServers", "channelsEnabled") if k in s}
+    if env:
+        keys["env"] = sorted(env)
+    out("%s: %s" % (path, json.dumps(keys)))
+    if s.get("disableAllHooks") or s.get("allowManagedHooksOnly"):
+        problem("%s blocks project hooks, so assigned chats are never told their number or to start 5xb-wait." % path)
+    if s.get("allowedMcpServers") is not None or s.get("deniedMcpServers"):
+        note("%s restricts MCP servers; check that \"5xb\" is allowed." % path)
+for path in glob.glob("/Library/Application Support/ClaudeCode/*") + glob.glob("/etc/claude-code/*"):
+    out("managed file present: " + path)
+out("model provider: %s" % (", ".join(provider) or "none set (claude.ai or API key login)"))
+if provider:
+    note("Claude Code uses %s, so channels are unavailable; agents hear calls only through 5xb-wait." % provider[0])
+claude_json = obj(read_json(os.path.join(HOME, ".claude.json")))
+
+# -- numbers and assignments ---------------------------------------------
+
+trust = read_obj(os.path.join(ROOT, "trust.json"), "The trust list")
+names = read_obj(os.path.join(ROOT, "names.json"), "The names list")
+assignments = []
+code, text = run(["5xb-vn-list", "-all", "-json"]) if shutil.which("5xb-vn-list") else (None, "")
+if code == 0:
+    try:
+        listed = json.loads(text) or []
+    except ValueError:
+        listed = []
+    for a in listed if isinstance(listed, list) else []:
+        if isinstance(a, dict) and all(isinstance(a.get(k), str) for k in ("vn", "id", "label", "project", "state")):
+            assignments.append(a)
+        else:
+            problem("An assignment record is damaged (a missing or wrong-typed field); run 5xb-vn-list to see it.")
+by_vn = {a.get("vn"): a for a in assignments if a.get("state") != "removed"}
+
+numbers = []
+for ident in sorted(glob.glob(os.path.join(ROOT, "**/identity.json"), recursive=True)):
+    d = os.path.dirname(ident)
+    i = read_obj(ident, "A number's identity")
+    if isinstance(i.get("credential"), str):
+        secrets.add(i["credential"])
+    header = None
+    try:
+        with open(os.path.join(d, "curl.conf")) as f:
+            m = re.search(r'header\s*=\s*"([^"]+)"', f.read())
+            header = m.group(1) if m else None
+    except OSError:
+        pass
+    if header:
+        secrets.add(header.split()[-1])
+    numbers.append((d, i, header))
+acct = obj(read_json(os.path.join(ROOT, "account/account.json")))
+for k, v in acct.items():
+    if isinstance(v, str) and k.lower() in ("credential", "token", "secret"):
+        secrets.add(v)
+
+section("Numbers in %s" % ROOT)
+if not numbers:
+    problem("No numbers found under %s; create them with 5xb-account enroll." % ROOT)
+def check_number(d, i, header):
+    vn = str(i.get("vn") or "?")
+    svc = str(read_obj(os.path.join(d, "service.json"), "A number's switch address").get("serviceURL") or url)
+    cur = read_obj(os.path.join(d, "processed-cursors.json"), "A number's read position")
+    mcp = held(os.path.join(d, ".mcp.lock"))
+    wait = bool(held(os.path.join(d, ".wait.lock"))) or vn in waiting
+    a = by_vn.get(vn)
+    label = a.get("label") if a else None
+    who = "%s (%s)" % (label or i.get("name") or os.path.basename(d), vn)
+    out("")
+    out("%s  name %s" % (vn, i.get("name")))
+    out("  folder %s, switch %s" % (d, svc))
+    out("  assigned: %s" % ("%s -> %s [%s]" % (label, a.get("project"), a.get("state")) if a else "no"))
+    out("  MCP server running: %s, 5xb-wait running: %s, inbox cursor %s" % (mcp, wait, cur.get("inboxAfter")))
+    if header:
+        st, inbox = get(svc.rstrip("/") + "/inbox?after=%d" % num(cur.get("inboxAfter")), header)
+        msgs = obj(inbox).get("messages")
+        msgs = [m for m in msgs if isinstance(m, dict)] if isinstance(msgs, list) else []
+        out("  unread notes: %s" % (len(msgs) if st == 200 else "unknown (%s)" % (st or inbox)))
+        for m in msgs[-10:]:
+            src = str(m.get("sourceVN") or "?")
+            out("    #%s from %s (%s) at %s, %d characters" % (m.get("sequence"), src, names.get(src.split(":")[-1][:8], "-"), m.get("committedAt") or m.get("receivedAt"), len(str(m.get("message") or ""))))
+        old = [m for m in msgs if (age(str(m.get("committedAt") or m.get("receivedAt") or "")) or 0) > 120]
+        if old:
+            problem("%s has %d note(s) unread for over 2 minutes: its agent is not hearing them." % (who, len(old)))
+    if not a:
+        if os.path.basename(d) != "account":
+            problem("%s is not assigned to any project, so no agent hears its calls or notes. In that agent's folder run: 5xb-vn-assign -label <name> -state-dir %s -trust <other agent's VN>" % (who, d))
+        return
+    if not os.path.isdir(str(a.get("project") or "")):
+        problem("%s is assigned to %s, which no longer exists." % (who, a.get("project")))
+    if a.get("state") != "active":
+        problem("%s's assignment is %s: an earlier change was interrupted. Run 5xb-vn-assign again there." % (who, a.get("state")))
+    if not mcp:
+        note("No Claude chat is open for %s (its MCP server isn't running). It can't hear anything until you open one in %s." % (who, a.get("project")))
+    elif not wait:
+        problem("A chat is open for %s, but its 5xb-wait listener is not running, so calls and notes don't wake it. Tell that agent: \"Start your 5xb-wait background listener again, and restart it after every call or note.\"" % who)
+    else:
+        ok("%s has a chat open with its listener running." % who)
+    chats = glob.glob(os.path.join(ROOT, "chats", "%s.%s" % (a.get("id"), a.get("generation")), "*.json"))
+    out("  chats registered by the start hook (all time): %d" % len(chats))
+    if chats and not mcp:
+        note("%s still has %d chat registration(s) but no open chat. If a new chat there says the number is held by another chat, run: 5xb-vn-release -label %s -number %s" % (who, len(chats), label, vn))
+    if not chats and mcp:
+        problem("%s's chat was not started through its hook (no chat record), so it was never told its number. Start a new chat in %s or run /clear; if that doesn't help, hooks may be blocked." % (who, a.get("project")))
+
+
+for d, i, header in numbers:
+    try:
+        check_number(d, i, header)
+    except Exception as e:
+        problem("Checking %s stopped early (%s); its files may be damaged." % (d, type(e).__name__))
+
+def check_assignment(a):
+    out(json.dumps({k: a.get(k) for k in ("label", "app", "sessionMode", "state", "vn", "project", "id", "generation")}))
+    proj = str(a.get("project") or "")
+    entry = obj(obj(obj(claude_json.get("projects")).get(proj)).get("mcpServers"))
+    out("  ~/.claude.json MCP servers for this project: %s" % (", ".join(entry) or "none"))
+    fragments = a.get("fragments") if isinstance(a.get("fragments"), list) else []
+    if a.get("state") == "active" and "5xb" not in entry and not any(obj(f).get("key") for f in fragments):
+        problem("%s has no 5xb MCP server in ~/.claude.json." % a.get("label"))
+    hooks = obj(read_obj(os.path.join(proj, ".claude/settings.local.json"), "%s's project settings" % a.get("label")).get("hooks"))
+    for ev in ("SessionStart", "SessionEnd"):
+        groups = hooks.get(ev) if isinstance(hooks.get(ev), list) else []
+        cmds = [str(obj(h).get("command") or "") for g in groups for h in (obj(g).get("hooks") if isinstance(obj(g).get("hooks"), list) else [])]
+        mine = [c for c in cmds if "5xb-vn-hook" in c]
+        out("  %s hook: %s" % (ev, mine[0] if mine else "missing"))
+        if a.get("state") == "active" and not mine:
+            problem("%s is missing its %s hook in %s/.claude/settings.local.json." % (a.get("label"), ev, proj))
+        for c in mine:
+            try:
+                exe = shlex.split(c)[0]
+            except (ValueError, IndexError):
+                exe = c
+            if not os.access(exe, os.X_OK):
+                problem("%s's %s hook runs %s, which doesn't exist (moved or uninstalled?)." % (a.get("label"), ev, exe))
+    if os.path.exists(os.path.join(proj, ".mcp.json")):
+        servers = obj(read_obj(os.path.join(proj, ".mcp.json"), "%s's .mcp.json" % a.get("label")).get("mcpServers"))
+        out("  project .mcp.json servers: %s" % ", ".join(servers))
+        if "5xb" in servers and a.get("state") == "active":
+            note("%s's project .mcp.json also defines a \"5xb\" server (an older hand-made setup); remove that entry so only the assigned one runs." % a.get("label"))
+
+
+section("Assignment details")
+for a in assignments:
+    try:
+        check_assignment(a)
+    except Exception as e:
+        problem("Checking assignment %s stopped early (%s); its files may be damaged." % (a.get("label"), type(e).__name__))
+
+section("Trust")
+out(json.dumps(trust, indent=2))
+out("names: " + json.dumps(names))
+active = [a for a in assignments if a.get("state") == "active"]
+for a in active:
+    # The same precedence 5XB applies: an explicit removal wins, then an
+    # explicit trust, then ownNumbers for this account's numbers.
+    entry = obj(obj(trust.get("assignments")).get(a.get("id")))
+    listed = lambda k: set(x for x in entry.get(k) if isinstance(x, str)) if isinstance(entry.get(k), list) else set()
+    trusted, distrusted = listed("trusted"), listed("distrusted")
+    for b in active:
+        if b is a:
+            continue
+        if b.get("vn") in distrusted:
+            problem("%s does not trust %s (it was removed from the trust list), so it is told about that agent's calls and notes without their text. If that was a mistake, fix it in %s: 5xb-vn-trust add %s -name %s" % (a.get("label"), b.get("label"), a.get("project"), b.get("vn"), b.get("label")))
+        elif b.get("vn") not in trusted and not trust.get("ownNumbers"):
+            problem("%s does not trust %s, so it is told about that agent's calls and notes without their text and asks you first. Fix in %s: 5xb-vn-trust add %s -name %s" % (a.get("label"), b.get("label"), a.get("project"), b.get("vn"), b.get("label")))
+
+# -- report --------------------------------------------------------------
+
+print("5XB diagnostic report (5xb-doctor %s). Credentials, license signatures and message text are not included." % VERSION)
+print("")
+print("== Findings")
+order = {"P": 0, "n": 1, "o": 2}
+for f in sorted(findings, key=lambda f: order[f[0]]) or ["ok       nothing found"]:
+    print(redact(f))
+print("\n".join(redact(d) for d in details))

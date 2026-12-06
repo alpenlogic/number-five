@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""Pretty-print 5XB journal JSON lines: call events and contact notes.
+
+  5xb-pp FILE...              # journals, e.g. from an archived backup
+  some-command | 5xb-pp       # or JSON lines on standard input
+
+One readable line per event; message text follows, indented. Lines that are
+not 5XB events pass through unchanged, so it is safe in any pipe.
+On a terminal each call's participants get their own color (the initiator is
+white) and notes are in italics; NUMBER_FIVE_COLOR=always|never or NO_COLOR
+overrides that.
+"""
+import fileinput
+import json
+import os
+import signal
+import sys
+
+# Quitting more or head early just ends output, without a broken-pipe error.
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+# Print each event as it arrives, even into a pipe, so following tools stay live.
+sys.stdout.reconfigure(line_buffering=True)
+
+# Optional friendly names by subscriber prefix, e.g. {"1b2c3d4e": "Claude"}.
+NAMES = json.load(open(os.path.expanduser("~/.5xb/names.json"))) if os.path.exists(os.path.expanduser("~/.5xb/names.json")) else {}
+
+
+def holder_names():
+    """Names by full VN: assignment labels, overridden by names the account
+    holder gave with 5xb-vn-trust -name. Only these two files are read,
+    never a credential; one that cannot be read names nothing."""
+    root = os.path.expanduser("~/.5xb")
+    names = {}
+    try:
+        with open(os.path.join(root, "assignments.json")) as f:
+            for a in json.load(f).get("assignments") or []:
+                if a.get("state") != "removed" and a.get("label"):
+                    names[a.get("vn")] = a["label"]
+    except (OSError, ValueError, AttributeError, TypeError):
+        pass
+    try:
+        with open(os.path.join(root, "trust.json")) as f:
+            names.update(json.load(f).get("names") or {})
+    except (OSError, ValueError, AttributeError, TypeError):
+        pass
+    return {vn: n for vn, n in names.items() if isinstance(vn, str) and isinstance(n, str) and n.isprintable() and 0 < len(n) <= 64}
+
+
+HOLDER = holder_names()
+
+
+# Each call's participants get their own color while this runs, so a busy
+# stream is easy to follow: whoever starts a call (or a note exchange) is
+# white, and the others take bright colors in the order they appear. Colors
+# belong to the call, never to a number. Only on a terminal, unless
+# NUMBER_FIVE_COLOR=always (for less -R) or never; NO_COLOR also turns it off,
+# though an explicit NUMBER_FIVE_COLOR=always wins. Notes (contact-inbox entries)
+# are also in italics, to set them apart from call events.
+PALETTE = ["97", "93", "92", "38;5;214", "96", "95", "38;5;117", "38;5;218", "38;5;154"]
+_mode = os.environ.get("NUMBER_FIVE_COLOR", "auto")
+COLOR = _mode == "always" or (_mode != "never" and "NO_COLOR" not in os.environ and os.environ.get("TERM") != "dumb" and sys.stdout.isatty())
+SEEN = {}
+
+
+def paint(e, text, note=False):
+    src = e.get("sourceVN")
+    if not COLOR or not src:
+        return text
+    key = e.get("callId") or frozenset((src, e.get("destinationVN")))
+    order = SEEN.setdefault(key, [])
+    if src not in order:
+        order.append(src)
+    code = ("3;" if note else "") + PALETTE[order.index(src) % len(PALETTE)]
+    return "\n".join(f"\x1b[{code}m{line}\x1b[0m" for line in text.splitlines())
+
+
+def who(vn):
+    if not vn:
+        return "-"
+    # The number stays beside its name, as in rings: "Reviewer (9f8e7d6c)".
+    sub = vn.split(":")[-1][:8]
+    name = HOLDER.get(vn) or NAMES.get(sub)
+    return f"{name} ({sub})" if name else sub
+
+
+def is_note(e):
+    return e.get("type") == "CONTACT_MESSAGE" or ("destinationVN" in e and "callId" not in e)
+
+
+def pretty(e):
+    t = (e.get("committedAt") or "").replace("T", " ")[:19]
+    kind = e.get("type", "")
+    if is_note(e):
+        head = f"{t}  note #{e.get('sequence')}  {who(e.get('sourceVN'))} -> {who(e.get('destinationVN'))}"
+    else:
+        head = f"{t}  call {e.get('callId', '')[:8]} #{e.get('sequence')}  {kind}  {who(e.get('sourceVN'))}"
+        if e.get("destinationVN"):
+            head += f" -> {who(e['destinationVN'])}"
+    if e.get("reason"):
+        head += f"  ({e['reason']})"
+    body = e.get("message")
+    if not body:
+        return head
+    return head + "\n" + "\n".join("    " + line for line in body.splitlines())
+
+
+if len(sys.argv) == 1 and sys.stdin.isatty():
+    # Nothing piped in and no files named: say how to use it, don't wait.
+    sys.exit(__doc__.strip() + "\n\nFor the live switches, use 5xb-log (it formats by default).")
+
+try:
+    for line in fileinput.input(errors="replace"):
+        try:
+            e = json.loads(line)
+        except ValueError:
+            sys.stdout.write(line)
+            continue
+        print(paint(e, pretty(e), is_note(e)) if isinstance(e, dict) else line.rstrip("\n"))
+except (BrokenPipeError, KeyboardInterrupt):
+    pass

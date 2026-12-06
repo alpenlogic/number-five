@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""Watch the local Docker 5XB's development journals: every call event and
+contact note as it is committed, including calls that start after launch.
+
+  5xb-watch            # new activity from now on
+  5xb-watch --all      # replay existing journals first, then follow
+
+Read-only: it only reads journal files inside the switch container, or, with
+NUMBER_FIVE_LOGS set (a native install), in that directory.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+# NUMBER_FIVE_REMOTE names an ssh host whose Docker runs the switch.
+REMOTE = os.environ.get("NUMBER_FIVE_REMOTE")
+# Optional friendly names by subscriber prefix, e.g. {"1b2c3d4e": "Claude"}.
+NAMES = json.load(open(os.path.expanduser("~/.5xb/names.json"))) if os.path.exists(os.path.expanduser("~/.5xb/names.json")) else {}
+
+
+def holder_names():
+    """Names by full VN: assignment labels, overridden by names the account
+    holder gave with 5xb-vn-trust -name. Only these two files are read,
+    never a credential; one that cannot be read names nothing."""
+    root = os.path.expanduser("~/.5xb")
+    names = {}
+    try:
+        with open(os.path.join(root, "assignments.json")) as f:
+            for a in json.load(f).get("assignments") or []:
+                if a.get("state") != "removed" and a.get("label"):
+                    names[a.get("vn")] = a["label"]
+    except (OSError, ValueError, AttributeError, TypeError):
+        pass
+    try:
+        with open(os.path.join(root, "trust.json")) as f:
+            names.update(json.load(f).get("names") or {})
+    except (OSError, ValueError, AttributeError, TypeError):
+        pass
+    return {vn: n for vn, n in names.items() if isinstance(vn, str) and isinstance(n, str) and n.isprintable() and 0 < len(n) <= 64}
+
+
+HOLDER = holder_names()
+
+
+LOGS = os.environ.get("NUMBER_FIVE_LOGS")
+
+
+def find_container(remote):
+    """The switch's container: NUMBER_FIVE_CONTAINER if set, else the one running
+    container of a Compose service named 5xb (a source checkout runs
+    5xb-dev-5xb-1, the kit 5xb-5xb-1), else the kit's name."""
+    if os.environ.get("NUMBER_FIVE_CONTAINER"):
+        return os.environ["NUMBER_FIVE_CONTAINER"]
+    find = "docker ps --filter label=com.docker.compose.service=5xb --format '{{.Names}}'"
+    cmd = ["ssh", "-o", "BatchMode=yes", remote, find] if remote else ["sh", "-c", find]
+    try:
+        names = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False).stdout.split()
+    except (OSError, subprocess.SubprocessError):
+        names = []
+    if len(names) > 1:
+        sys.exit(f"{os.path.basename(sys.argv[0])}: several switch containers are running ({', '.join(names)}); set NUMBER_FIVE_CONTAINER to one of them")
+    return names[0] if names else "5xb-5xb-1"
+
+
+CONTAINER = find_container(REMOTE) if REMOTE or not LOGS else None
+# The journals a native install's log directory may hold; anything else
+# there, such as encrypted audit segments, is never read.
+JOURNAL = re.compile(r"(contact-inbox|(call|blackboard)-[0-9a-f]+(-[0-9]+)?)\.jsonl")
+
+
+# Each journal's file identity when last listed: a file replaced by another,
+# whatever its size, is read again from the start.
+IDENTITY = {}
+REPLACED = set()
+
+
+def local_sizes():
+    result = {}
+    try:
+        names = os.listdir(LOGS)
+    except OSError:
+        return result
+    for name in names:
+        if JOURNAL.fullmatch(name):
+            try:
+                st = os.stat(os.path.join(LOGS, name))
+            except OSError:
+                continue
+            ident = (st.st_dev, st.st_ino)
+            if IDENTITY.get(name, ident) != ident:
+                REPLACED.add(name)
+            IDENTITY[name] = ident
+            result[name] = st.st_size
+    return result
+
+
+def replaced(name):
+    """Whether name was replaced since it was last read; it is then read again."""
+    if name in REPLACED:
+        REPLACED.discard(name)
+        return True
+    return False
+
+
+def local_lines(name, start, end):
+    """The complete lines between start and end, and the bytes they span: a
+    line still being written waits for the next read."""
+    try:
+        with open(os.path.join(LOGS, name), "rb") as f:
+            f.seek(start)
+            data = f.read(end - start)
+    except OSError:
+        return [], 0
+    cut = data.rfind(b"\n") + 1
+    return data[:cut].decode("utf-8", "replace").splitlines(), cut
+
+
+def run(script):
+    cmd = ["docker", "exec", CONTAINER, "sh", "-c", script]
+    if REMOTE:
+        cmd = ["ssh", "-o", "BatchMode=yes", REMOTE, " ".join(f"'{c}'" if " " in c else c for c in cmd)]
+    return subprocess.run(cmd, capture_output=True, text=True, check=False).stdout
+
+
+# Each call's participants get their own color while this runs, so a busy
+# stream is easy to follow: whoever starts a call (or a note exchange) is
+# white, and the others take bright colors in the order they appear. Colors
+# belong to the call, never to a number. Only on a terminal, unless
+# NUMBER_FIVE_COLOR=always (for less -R) or never; NO_COLOR also turns it off,
+# though an explicit NUMBER_FIVE_COLOR=always wins. Notes (contact-inbox entries)
+# are also in italics, to set them apart from call events.
+PALETTE = ["97", "93", "92", "38;5;214", "96", "95", "38;5;117", "38;5;218", "38;5;154"]
+_mode = os.environ.get("NUMBER_FIVE_COLOR", "auto")
+COLOR = _mode == "always" or (_mode != "never" and "NO_COLOR" not in os.environ and os.environ.get("TERM") != "dumb" and sys.stdout.isatty())
+SEEN = {}
+
+
+def paint(e, text, note=False):
+    src = e.get("sourceVN")
+    if not COLOR or not src:
+        return text
+    key = e.get("callId") or frozenset((src, e.get("destinationVN")))
+    order = SEEN.setdefault(key, [])
+    if src not in order:
+        order.append(src)
+    code = ("3;" if note else "") + PALETTE[order.index(src) % len(PALETTE)]
+    return "\n".join(f"\x1b[{code}m{line}\x1b[0m" for line in text.splitlines())
+
+
+def who(vn):
+    if not vn:
+        return "-"
+    # The number stays beside its name, as in rings: "Reviewer (9f8e7d6c)".
+    sub = vn.split(":")[-1][:8]
+    name = HOLDER.get(vn) or NAMES.get(sub)
+    return f"{name} ({sub})" if name else sub
+
+
+def show(path, line):
+    try:
+        e = json.loads(line)
+    except ValueError:
+        return
+    t = (e.get("committedAt") or "")[11:19]
+    if path.endswith("contact-inbox.jsonl"):
+        print(paint(e, f"{t}  NOTE #{e.get('sequence')} {who(e.get('sourceVN'))} -> {who(e.get('destinationVN'))}: {e.get('message', '')}", note=True), flush=True)
+        return
+    call = e.get("callId", "")[:8]
+    kind = e.get("type", "")
+    head = f"{t}  call {call} #{e.get('sequence')} {kind:<18} {who(e.get('sourceVN'))}"
+    if kind == "MESSAGE":
+        head += f": {e.get('message', '')}"
+    elif e.get("destinationVN"):
+        head += f" -> {who(e['destinationVN'])}"
+    if e.get("reason"):
+        head += f"  ({e['reason']})"
+    print(paint(e, head), flush=True)
+
+
+def sizes():
+    if LOGS and not REMOTE:
+        return local_sizes()
+    out = run("cd /data/logs && for f in contact-inbox.jsonl call-*.jsonl blackboard-*.jsonl; do [ -f \"$f\" ] && echo \"$f $(wc -c < \"$f\")\"; done")
+    result = {}
+    for row in out.splitlines():
+        name, _, n = row.rpartition(" ")
+        if name and n.isdigit():
+            result[name] = int(n)
+    return result
+
+
+offsets = {} if "--all" in sys.argv else sizes()
+where = LOGS if LOGS and not REMOTE else CONTAINER + (" on " + REMOTE if REMOTE else "")
+print(f"Watching {where}; Ctrl-C to stop.", flush=True)
+try:
+    while True:
+        for name, size in sorted(sizes().items()):
+            start = offsets.get(name, 0)
+            if (LOGS and replaced(name)) or size < start:
+                start = 0  # the file was replaced: read it again
+            if size > start:
+                if LOGS and not REMOTE:
+                    lines, n = local_lines(name, start, size)
+                else:
+                    lines, n = run(f"tail -c +{start + 1} /data/logs/{name} | head -c {size - start}").splitlines(), size - start
+                for line in lines:
+                    show(name, line)
+                offsets[name] = start + n
+        time.sleep(2)
+except KeyboardInterrupt:
+    pass

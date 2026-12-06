@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""Browse past 5XB conversations in vim.
+
+Copies the switch's development journals into a local folder, writes a
+readable transcript per call beside each raw journal, and opens them in vim
+read-only. The originals inside the container (or, with NUMBER_FIVE_LOGS set for
+a native install, in that directory) are never modified.
+
+  5xb-edit              # index of all calls and notes, newest first
+  5xb-edit 01dcc8ab     # one call, by the start of its call ID
+  5xb-edit notes        # contact notes
+  5xb-edit --raw ID     # the raw JSONL journal instead of the transcript
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+args = [a for a in sys.argv[1:]]
+# NUMBER_FIVE_REMOTE names an ssh host whose Docker runs the switch.
+REMOTE = os.environ.get("NUMBER_FIVE_REMOTE")
+raw = "--raw" in args
+args = [a for a in args if a != "--raw"]
+OUT = os.path.expanduser(f"~/.cache/5xb-logs/{re.sub(r'[^A-Za-z0-9.-]', '_', REMOTE) if REMOTE else 'local'}")
+# Optional friendly names by subscriber prefix, e.g. {"1b2c3d4e": "Claude"}.
+NAMES = json.load(open(os.path.expanduser("~/.5xb/names.json"))) if os.path.exists(os.path.expanduser("~/.5xb/names.json")) else {}
+
+
+def who(vn):
+    if not vn:
+        return "-"
+    sub = vn.split(":")[-1][:8]
+    return NAMES.get(sub, sub)
+
+
+def find_container(remote):
+    """The switch's container: NUMBER_FIVE_CONTAINER if set, else the one running
+    container of a Compose service named 5xb (a source checkout runs
+    5xb-dev-5xb-1, the kit 5xb-5xb-1), else the kit's name."""
+    if os.environ.get("NUMBER_FIVE_CONTAINER"):
+        return os.environ["NUMBER_FIVE_CONTAINER"]
+    find = "docker ps --filter label=com.docker.compose.service=5xb --format '{{.Names}}'"
+    cmd = ["ssh", "-o", "BatchMode=yes", remote, find] if remote else ["sh", "-c", find]
+    try:
+        names = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False).stdout.split()
+    except (OSError, subprocess.SubprocessError):
+        names = []
+    if len(names) > 1:
+        sys.exit(f"{os.path.basename(sys.argv[0])}: several switch containers are running ({', '.join(names)}); set NUMBER_FIVE_CONTAINER to one of them")
+    return names[0] if names else "5xb-5xb-1"
+
+
+def fetch():
+    """Copy /data/logs out of the container into OUT/raw, replacing the copy."""
+    tmp = tempfile.mkdtemp(prefix="5xb-logs-")
+    try:
+        if REMOTE:
+            container = find_container(REMOTE)
+            remote = f"/tmp/5xb-logs-{os.getpid()}"
+            subprocess.run(["ssh", "-o", "BatchMode=yes", REMOTE,
+                            f"rm -rf {remote} && docker cp -q {container}:/data/logs {remote} && tar -C {remote} -cf - . && rm -rf {remote}"],
+                           stdout=open(os.path.join(tmp, "logs.tar"), "wb"), check=True)
+            os.makedirs(os.path.join(tmp, "logs"))
+            subprocess.run(["tar", "-C", os.path.join(tmp, "logs"), "-xf", os.path.join(tmp, "logs.tar")], check=True)
+        elif os.environ.get("NUMBER_FIVE_LOGS"):
+            # Only the journals: never other files, such as audit segments.
+            logs = os.environ["NUMBER_FIVE_LOGS"]
+            os.makedirs(os.path.join(tmp, "logs"))
+            for name in os.listdir(logs):
+                if re.fullmatch(r"(contact-inbox|(call|blackboard)-[0-9a-f]+(-[0-9]+)?)\.jsonl", name):
+                    shutil.copy(os.path.join(logs, name), os.path.join(tmp, "logs", name))
+        else:
+            subprocess.run(["docker", "cp", "-q", f"{find_container(None)}:/data/logs", tmp], check=True)
+        dest = os.path.join(OUT, "raw")
+        shutil.rmtree(dest, ignore_errors=True)
+        os.makedirs(OUT, mode=0o700, exist_ok=True)
+        shutil.copytree(os.path.join(tmp, "logs"), dest)
+        return dest
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def events(path):
+    out = []
+    for line in open(path, encoding="utf-8", errors="replace"):
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            pass
+    return out
+
+
+def transcript(evs):
+    lines = []
+    for e in evs:
+        t = (e.get("committedAt") or "").replace("T", " ")[:19]
+        kind = e.get("type", "")
+        row = f"{t}  #{e.get('sequence'):<4} {kind:<20} {who(e.get('sourceVN'))}"
+        if e.get("destinationVN"):
+            row += f" -> {who(e['destinationVN'])}"
+        if e.get("reason"):
+            row += f"  ({e['reason']})"
+        lines.append(row)
+        if kind == "MESSAGE":
+            for text in (e.get("message") or "").splitlines() or [""]:
+                lines.append(f"        {text}")
+            lines.append("")
+    return "\n".join(lines) + "\n"
+
+
+raw_dir = fetch()
+text_dir = os.path.join(OUT, "transcripts")
+shutil.rmtree(text_dir, ignore_errors=True)
+os.makedirs(text_dir)
+calls = []
+files = {}
+for name in os.listdir(raw_dir):
+    prefix = next((p for p in ("call-", "blackboard-") if name.startswith(p)), None)
+    if prefix and name.endswith(".jsonl"):
+        cid = name[len(prefix):-len(".jsonl")]
+        files[cid] = name
+        evs = events(os.path.join(raw_dir, name))
+        if not evs:
+            continue
+        with open(os.path.join(text_dir, cid + ".txt"), "w") as f:
+            f.write(transcript(evs))
+        first = evs[0]
+        msgs = sum(1 for e in evs if e.get("type") == "MESSAGE")
+        calls.append(((first.get("committedAt") or ""), cid, who(first.get("sourceVN")), who(first.get("destinationVN")), msgs))
+notes_path = os.path.join(raw_dir, "contact-inbox.jsonl")
+if os.path.exists(notes_path):
+    with open(os.path.join(text_dir, "notes.txt"), "w") as f:
+        for e in events(notes_path):
+            t = (e.get("committedAt") or "").replace("T", " ")[:19]
+            f.write(f"{t}  NOTE #{e.get('sequence')} {who(e.get('sourceVN'))} -> {who(e.get('destinationVN'))}\n")
+            for text in (e.get("message") or "").splitlines() or [""]:
+                f.write(f"        {text}\n")
+            f.write("\n")
+calls.sort(reverse=True)
+with open(os.path.join(text_dir, "index.txt"), "w") as f:
+    f.write("Calls, newest first. Put the cursor on a call ID and press gf to open it.\n")
+    f.write("Contact notes: notes.txt\n\n")
+    for when, cid, caller, callee, msgs in calls:
+        f.write(f"{when.replace('T', ' ')[:19]}  {cid}.txt  {caller} -> {callee}  ({msgs} messages)\n")
+
+if not args:
+    target = os.path.join(text_dir, "index.txt")
+elif args[0] == "notes":
+    target = os.path.join(raw_dir if raw else text_dir, "contact-inbox.jsonl" if raw else "notes.txt")
+else:
+    matches = [c[1] for c in calls if c[1].startswith(args[0])]
+    if len(matches) != 1:
+        sys.exit(f"5xb-edit: {len(matches)} calls start with {args[0]!r}; give more of the call ID")
+    target = os.path.join(raw_dir, files[matches[0]]) if raw else os.path.join(text_dir, matches[0] + ".txt")
+os.chdir(text_dir)
+os.execvp("vim", ["vim", "-R", target])

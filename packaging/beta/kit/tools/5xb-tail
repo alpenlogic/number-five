@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""Show a 5XB's latest journal events, pretty-printed, then follow new ones
+as they are committed, like tail -f.
+
+  5xb-tail                # last 20 events (calls and notes), then follow
+  5xb-tail -n 50          # last 50 events first
+  5xb-tail 01dcc8ab       # one call, by the start of its call ID
+  5xb-tail notes          # contact notes only
+  5xb-tail --raw ...      # JSON lines instead of formatted text
+
+Read-only: it only reads journal files inside the switch container (on the
+ssh host NUMBER_FIVE_REMOTE, if set), or, with NUMBER_FIVE_LOGS set (a native install), in that directory. Ctrl-C stops.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+argv = sys.argv[1:]
+container, remote, raw, count, scope = None, os.environ.get("NUMBER_FIVE_REMOTE"), False, 20, "all"
+while argv:
+    a = argv.pop(0)
+    if a == "--raw":
+        raw = True
+    elif a == "-n" and argv and argv[0].isdigit():
+        count = int(argv.pop(0))
+    elif a in ("-h", "--help"):
+        sys.exit(__doc__.strip())
+    elif a == "notes" or re.fullmatch(r"[0-9a-f]+", a):
+        scope = a
+    else:
+        sys.exit(f"5xb-tail: unrecognized argument {a!r}\n\n" + __doc__.strip())
+
+
+LOGS = os.environ.get("NUMBER_FIVE_LOGS")
+
+
+def find_container(remote):
+    """The switch's container: NUMBER_FIVE_CONTAINER if set, else the one running
+    container of a Compose service named 5xb (a source checkout runs
+    5xb-dev-5xb-1, the kit 5xb-5xb-1), else the kit's name."""
+    if os.environ.get("NUMBER_FIVE_CONTAINER"):
+        return os.environ["NUMBER_FIVE_CONTAINER"]
+    find = "docker ps --filter label=com.docker.compose.service=5xb --format '{{.Names}}'"
+    cmd = ["ssh", "-o", "BatchMode=yes", remote, find] if remote else ["sh", "-c", find]
+    try:
+        names = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False).stdout.split()
+    except (OSError, subprocess.SubprocessError):
+        names = []
+    if len(names) > 1:
+        sys.exit(f"{os.path.basename(sys.argv[0])}: several switch containers are running ({', '.join(names)}); set NUMBER_FIVE_CONTAINER to one of them")
+    return names[0] if names else "5xb-5xb-1"
+
+
+if remote or not LOGS:
+    container = find_container(remote)
+# The journals a native install's log directory may hold; anything else
+# there, such as encrypted audit segments, is never read.
+JOURNAL = re.compile(r"(contact-inbox|(call|blackboard)-[0-9a-f]+(-[0-9]+)?)\.jsonl")
+
+
+# Each journal's file identity when last listed: a file replaced by another,
+# whatever its size, is read again from the start.
+IDENTITY = {}
+REPLACED = set()
+
+
+def local_sizes():
+    result = {}
+    try:
+        names = os.listdir(LOGS)
+    except OSError:
+        return result
+    for name in names:
+        if JOURNAL.fullmatch(name):
+            try:
+                st = os.stat(os.path.join(LOGS, name))
+            except OSError:
+                continue
+            ident = (st.st_dev, st.st_ino)
+            if IDENTITY.get(name, ident) != ident:
+                REPLACED.add(name)
+            IDENTITY[name] = ident
+            result[name] = st.st_size
+    return result
+
+
+def replaced(name):
+    """Whether name was replaced since it was last read; it is then read again."""
+    if name in REPLACED:
+        REPLACED.discard(name)
+        return True
+    return False
+
+
+def local_lines(name, start, end):
+    """The complete lines between start and end, and the bytes they span: a
+    line still being written waits for the next read."""
+    try:
+        with open(os.path.join(LOGS, name), "rb") as f:
+            f.seek(start)
+            data = f.read(end - start)
+    except OSError:
+        return [], 0
+    cut = data.rfind(b"\n") + 1
+    return data[:cut].decode("utf-8", "replace").splitlines(), cut
+
+
+def run(script):
+    cmd = ["docker", "exec", container, "sh", "-c", script]
+    if remote:
+        cmd = ["ssh", "-o", "BatchMode=yes", remote, " ".join(f"'{c}'" if " " in c else c for c in cmd)]
+    return subprocess.run(cmd, capture_output=True, text=True, errors="replace", check=False).stdout
+
+
+def wanted(name):
+    if scope == "all":
+        return name == "contact-inbox.jsonl" or name.startswith(("call-", "blackboard-"))
+    if scope == "notes":
+        return name == "contact-inbox.jsonl"
+    return name.startswith(("call-" + scope, "blackboard-" + scope))
+
+
+def sizes():
+    if LOGS and not remote:
+        return {name: n for name, n in local_sizes().items() if wanted(name)}
+    out = run("cd /data/logs 2>/dev/null && for f in contact-inbox.jsonl call-*.jsonl blackboard-*.jsonl; do [ -f \"$f\" ] && echo \"$f $(wc -c < \"$f\")\"; done")
+    result = {}
+    for row in out.splitlines():
+        name, _, n = row.rpartition(" ")
+        if name and n.isdigit() and wanted(name):
+            result[name] = int(n)
+    return result
+
+
+def read(name, start, end):
+    """Lines of name from start to end, and how many bytes they span."""
+    if LOGS and not remote:
+        return local_lines(name, start, end)
+    return run(f"tail -c +{start + 1} /data/logs/{name} | head -c {end - start}").splitlines(), end - start
+
+
+def committed(line):
+    try:
+        return json.loads(line).get("committedAt", "")
+    except (ValueError, AttributeError):
+        return ""
+
+
+def emit(lines):
+    # Events from different files interleave by commit time.
+    rows = []
+    for line in lines:
+        try:
+            rows.append((json.loads(line).get("committedAt", ""), line))
+        except (ValueError, AttributeError):
+            pass
+    for _, line in sorted(rows, key=lambda r: r[0]):
+        out.write(line + "\n")
+    out.flush()
+
+
+if raw:
+    out, pp = sys.stdout, None
+else:
+    here = os.path.dirname(os.path.realpath(__file__))
+    pp = subprocess.Popen([os.path.join(here, "5xb-pp")], stdin=subprocess.PIPE, text=True)
+    out = pp.stdin
+
+try:
+    offsets = sizes()
+    history = []
+    for name, size in offsets.items():
+        lines, offsets[name] = read(name, 0, size)
+        history += lines
+    history.sort(key=committed)
+    emit(history[-count:] if count else [])
+    where = LOGS if LOGS and not remote else container + (" on " + remote if remote else "")
+    sys.stderr.write(f"-- following {where}; Ctrl-C to stop --\n")
+    while True:
+        time.sleep(2)
+        new = []
+        for name, size in sorted(sizes().items()):
+            start = offsets.get(name, 0)
+            if (LOGS and replaced(name)) or size < start:
+                start = 0  # the file was replaced: read it again
+            if size > start:
+                lines, n = read(name, start, size)
+                new += lines
+                offsets[name] = start + n
+        emit(new)
+except (KeyboardInterrupt, BrokenPipeError):
+    pass
+finally:
+    if pp:
+        try:
+            pp.stdin.close()
+        except BrokenPipeError:
+            pass
+        pp.wait()
