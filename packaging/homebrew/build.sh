@@ -38,7 +38,7 @@ for platform in darwin-arm64 darwin-amd64 linux-arm64 linux-amd64; do
     go build -tags codexruntime -ldflags "-s -w" -o "$stage/bin/5xb-mcp-codex" ./cmd/5xb-mcp)
   cp "$tree"/packaging/beta/kit/tools/* "$stage/tools/"
   chmod 755 "$stage"/tools/* "$stage"/bin/*
-  cp "$tree/THIRD-PARTY-NOTICES.txt" "$tree/packaging/homebrew/README.md" "$tree/packaging/homebrew/START-HERE.md" "$tree/packaging/homebrew/PROMPTS.md" "$tree/packaging/homebrew/5xb.json" "$stage/"
+  cp "$tree/LICENSE" "$tree/NOTICE" "$tree/THIRD-PARTY-NOTICES.txt" "$tree/packaging/homebrew/README.md" "$tree/packaging/homebrew/START-HERE.md" "$tree/packaging/homebrew/PROMPTS.md" "$tree/packaging/homebrew/5xb.json" "$stage/"
   cp -R "$tree/skills/vphone" "$stage/skill"
   rm -r "$stage/skill/tests" "$stage/skill/resources.go"
   printf '5XB %s, %s\nprofile: developer build (private switch; keeps call transcripts and notes locally)\nsource commit %s\nbuilt %s\n' "$version" "$platform" "$source" "$built" > "$stage/VERSION.txt"
@@ -54,6 +54,6 @@ done
 printf '%s\n' "$formula" > "$kit/tap/Formula/number-five.rb"
 # One human walkthrough serves the tap front page and the installed guide.
 cp "$tree/packaging/homebrew/README.md" "$kit/tap/README.md"
-cp "$tree/packaging/homebrew/START-HERE.md" "$kit/tap/"
+cp "$tree/packaging/homebrew/START-HERE.md" "$tree/LICENSE" "$tree/NOTICE" "$kit/tap/"
 (cd "$kit/release" && shasum -a 256 number-five-*.tar.gz > SHA256SUMS)
 echo "Built $kit from $source: tap/ for alpenlogic/homebrew-number-five, release/ for its release v$version"
