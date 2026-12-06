@@ -18,22 +18,43 @@ the names do, and your data moves once with one command.
 ### Upgrading from vSwitch beta.8
 
 Your account, numbers, trust lists, assignments and unread notes carry over.
-Let calls in progress finish first: stopping the switch ends them. Then, in
-Terminal:
 
-```sh
-brew services stop vswitch
-brew install alpenlogic/number-five/number-five
-brew uninstall vswitch
-5xb-migrate            # shows what it will do; changes nothing
-5xb-migrate -apply
-5xb-start
-```
+1. Let calls in progress finish: stopping the switch ends them.
+2. Close every Claude Code and Codex chat that uses a number, and stop any
+   listener or MCP server from the old install you started by hand. `5xb-migrate` refuses
+   while any of them still holds its lock, and names what is still running.
+3. In Terminal:
 
-Close your Claude Code and Codex chats and start each again (`5xb-claude -c`
-for Claude Code). If `5xb-migrate` lists a project whose hooks it could not
-update (you edited them, or they run programs from another folder), run
-`5xb-vn-assign` in that project again.
+   ```sh
+   brew services stop vswitch
+   brew install alpenlogic/number-five/number-five
+   brew uninstall vswitch
+   5xb-migrate            # shows what it will do; changes nothing
+   5xb-migrate -apply
+   5xb-start
+   ```
+
+4. If `5xb-migrate` listed projects it could not update, repair each before
+   opening it. It leaves a project alone when you had edited its hooks or MCP
+   entry, or when they run programs from another folder. Its number stays
+   assigned and its old entries stay in place. In that project folder:
+
+   ```sh
+   5xb-vn-unassign                 # add -app codex for a Codex project
+   ```
+
+   Unassigning keeps any entry you had edited. Open the project's
+   `.claude/settings.local.json` (or `.codex/hooks.json` and
+   `.codex/config.toml`) and `~/.claude.json`, and remove the old entries
+   you no longer want. Then give the folder the same number again:
+
+   ```sh
+   5xb-vn-assign -label NAME    # add -app codex for Codex
+   ```
+
+   It lists your numbers with their folders; choose the one this project had,
+   so its trust list and unread notes stay the same.
+5. Start your chats again (`5xb-claude -c` for Claude Code).
 
 ## What was new in beta.8
 
